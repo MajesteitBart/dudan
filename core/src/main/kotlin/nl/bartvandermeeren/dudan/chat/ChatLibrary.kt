@@ -35,7 +35,7 @@ data class LibraryFile(
 }
 
 /** An answer with cards, documents or designs in it, as the library found it. The text stays in memory only. */
-data class LibraryReply(val chat: String, val title: String, val row: String, val seconds: Double?, val text: String)
+data class LibraryReply(val chat: String, val title: String, val row: String, val seconds: Double?, val text: String, val offset: Int = 0)
 
 /** One card, document or design in its latest version, from whichever chat it is in. */
 class LibraryArtifact(val chat: String, val title: String, val seconds: Double?, val card: SavedCard, val replies: List<CardReply>) {
@@ -46,6 +46,10 @@ class LibraryArtifact(val chat: String, val title: String, val seconds: Double?,
 /** The cards of a chat in memory, each with when it last changed. It can be ahead of what the library read. */
 class LoadedCards(val title: String, val cards: Map<String, Pair<SavedCard, Double?>>)
 
+/** Booper labels app chats "dudan", Hermes uses "api_server", and older servers can omit the source. */
+fun SessionSummary.inLibrary(showAllChannels: Boolean) =
+    showAllChannels || source == null || source == "api_server" || source == "dudan"
+
 /**
  * The latest version of everything in [replies] with what the user did to it, newest first. [choices] gives what is
  * kept for a chat, and [live] the cards of a chat that is loaded, which can be ahead of what was read.
@@ -54,7 +58,9 @@ fun libraryArtifacts(
     replies: Collection<LibraryReply>, choices: (String) -> Map<String, CardChoices>, live: Map<String, LoadedCards> = emptyMap(),
 ): List<LibraryArtifact> = (replies.groupBy { it.chat }.let { found -> live.keys.associateWith { emptyList<LibraryReply>() } + found }).flatMap { (chat, found) ->
     fun recent(card: SavedCard, sent: Double?) = listOfNotNull(sent, card.choices.edit?.at?.let { it / 1000.0 }).maxOrNull()
-    val rows = found.distinctBy { it.row }.sortedWith(compareBy({ it.seconds ?: 0.0 }, { it.row.toLongOrNull() ?: 0 }))
+    val rows = found.distinctBy { it.row }.sortedWith(
+        compareBy<LibraryReply> { it.seconds ?: 0.0 }.thenByDescending { it.offset }.thenBy { it.row.toLongOrNull() ?: 0 }
+    )
     val answers = rows.map { CardReply("h_" + it.row, it.text) }
     val loaded = live[chat]
     loaded?.cards.orEmpty().map { (_, kept) -> LibraryArtifact(chat, loaded?.title.orEmpty(), recent(kept.first, kept.second), kept.first, answers) } +
@@ -170,26 +176,16 @@ class LibraryPager(
                 if (index > 0) delay(400)
                 pages++
             }
-            found = 0
-            val files = next(photo)
+            val replies = mutableListOf<LibraryReply>()
+            val files = next(photo, replies)
+            // Both callbacks publish to Compose state on the caller's dispatcher.
+            replies.forEach(reply)
             accept(files)
-            hits += files.size + found
+            hits += files.size + replies.size
         }
     }
 
-    private var found = 0
-
-    /** Only what the agent answered where the user can read it. */
-    private fun index(chat: String, title: String, row: HermesMessage) {
-        val id = row.id ?: return
-        if (row.role != "assistant" || row.displayKind == "hidden" || BackgroundWork.isDelivery(row) || WorkerReports.isReport(row)) return
-        val text = row.content.contentText()
-        if (text.length > 200_000 || !SavedCards.mayHold(text)) return
-        found++
-        reply(LibraryReply(chat, title, id, row.timestamp, text))
-    }
-
-    private suspend fun next(photo: (LibraryFile, String) -> Unit): List<LibraryFile> {
+    private suspend fun next(photo: (LibraryFile, String) -> Unit, replies: MutableList<LibraryReply>): List<LibraryFile> {
         if (pending.isEmpty() && moreChats) {
             val listing = api.sessionListing(source, 20, listingOffset)
             val added = listing.sessions.distinctBy { it.id }.filterNot { it.id in seen }
@@ -221,12 +217,19 @@ class LibraryPager(
             pending.removeFirst()
             return emptyList()
         }
+        // Offsets count back from the newest message, including on servers with opaque row ids.
+        fun index(row: HermesMessage, at: Int) {
+            val key = row.id ?: return
+            if (row.role != "assistant" || row.displayKind == "hidden" || BackgroundWork.isDelivery(row) || WorkerReports.isReport(row)) return
+            val text = row.content.contentText()
+            if (text.length <= 200_000 && SavedCards.mayHold(text)) replies += LibraryReply(id, title, key, row.timestamp, text, at)
+        }
         val first = rows.firstOrNull()?.id
         if (opening) {
             // The chat might have exactly one full page. Only index a distinct, identifiable row.
             val row = rows.singleOrNull()?.takeIf { it.id != null && it.id != previous }
             val files = if (row == null) emptyList() else withContext(Dispatchers.Default) {
-                index(id, title, row)
+                index(row, Int.MAX_VALUE)
                 libraryFiles(id, title, row, 0, fromStart = true, photo = photo)
             }
             pending.removeFirst()
@@ -248,7 +251,7 @@ class LibraryPager(
                     if (single == null && row.id != null) follow.add(Page(id, title, at, omittedRow = row.id))
                     else missing = true
                 }
-                index(id, title, row)
+                index(row, at)
                 libraryFiles(id, title, row, at, photo = photo)
             }
         }

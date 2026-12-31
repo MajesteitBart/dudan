@@ -62,11 +62,24 @@ class CardEditTest {
         assertTrue(context, "\"current_content\":[\"Six guests.\",{\"unchanged_component\":\"RadioGroup\"},\"## Shopping\\n\\n- [x] Dog food\\n- [ ] Coal\\n- [x] Milk\"]" in context)
     }
 
+    @Test fun restoringAfterAControlMovedUsesTheLayoutThatWasEdited() {
+        val mine = card("party", null, mixed).edited(mapOf(2 to "Bring flowers."), 10)
+        val changed = mixed.replace("[intro, day, list]", "[intro, list, day]")
+        val accepted = card("party", card("party", mine, mixed, changed).takeNewer(), mixed, changed)
+        val restored = card("party", accepted.restore(), mixed, changed)
+        assertEquals("Bring flowers.", restored.texts()[2])
+        assertTrue("Bring flowers." in restored.copyText())
+        assertFalse(restored.newer)
+    }
+
     @Test fun aVersionThatKnewTheTextReplacesItAndTheTextCanComeBack() {
         val one = plain("Old.")
         val two = plain("Agent's next.")
         val edited = card("plan", card("plan", null, one).edited(mapOf(0 to "Mine."), 10), one)
         val told = SavedCards.told(listOf(edited)).getValue("plan")
+        val later = edited.edited(mapOf(0 to "Still writing."), 11)
+        assertTrue(SavedCards.told(listOf(edited), mapOf("plan" to later)).isEmpty())
+        assertTrue(card("plan", told, two).newer)
         assertTrue(SavedCards.told(listOf(card("plan", told, one))).isEmpty())
         val next = card("plan", told, one, two)
         assertEquals("Agent's next.", next.texts()[0])
@@ -103,7 +116,24 @@ class CardEditTest {
         assertEquals("Old.", card("plan", card("plan", saved, plain("Old.")).original(), plain("Old.")).texts()[0])
     }
 
+    @Test fun documentsLeftOutOfTheRequestDoNotCountAsSeen() {
+        val documents = (0..200).map { i ->
+            val id = "plan-$i"
+            val text = block("root = Document(\"$id\", \"Plan\", \"Old.\")")
+            card(id, card(id, null, text).edited(mapOf(0 to "Edit $i."), 10), text)
+        }
+        val request = SavedCards.context(documents, true)!!
+        assertFalse("Edit 0." in request)
+        assertTrue("Edit 200." in request)
+        assertEquals(documents.drop(1).map { it.id }.toSet(), SavedCards.told(documents).keys)
+    }
+
     @Test fun theLibraryShowsEachThingOnceInItsLatestVersion() {
+        val unnumbered = listOf(
+            LibraryReply("a", "Trip", "abc", null, plain("Latest."), 0),
+            LibraryReply("a", "Trip", "xyz", null, plain("Earlier."), 40),
+        )
+        assertEquals("Latest.", libraryArtifacts(unnumbered, { emptyMap() }).single().card.texts()[0])
         val rows = listOf(
             LibraryReply("a", "Trip", "1", 10.0, plain("First.")), LibraryReply("a", "Trip", "4", 40.0, plain("Second.")),
             LibraryReply("b", "Other", "2", 20.0, plain("Elsewhere.")), LibraryReply("a", "Trip", "1", 10.0, plain("First.")),

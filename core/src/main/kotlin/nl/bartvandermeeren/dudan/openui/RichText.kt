@@ -51,11 +51,12 @@ data class RichText(val text: String, val lines: List<RichLine>, val marks: List
     }
 
     /**
-     * The text after the user changed it to [next] in the field. [caret] is where the cursor was before, and
-     * [typing] what new text should look like when a button said so. The result's text can differ from [next]:
+     * The text after the user changed it to [input] in the field. [caret] is where the cursor was before, and
+     * [typing] what new text should look like when a button said so. The result's text can differ from [input]:
      * Return on an empty list item ends the list, and `- ` at the start of a line begins one.
      */
-    fun edit(next: String, caret: Int, typing: Set<Mark>? = null): Pair<RichText, Int?> {
+    fun edit(input: String, caret: Int, typing: Set<Mark>? = null): Pair<RichText, Int?> {
+        val next = if ('\r' in input) input.replace("\r\n", "\n").replace('\r', '\n') else input
         if (next == text) return this to null
         // It starts at the cursor or before it. Without that, a Return above another line break would seem to be below it.
         var from = 0
@@ -94,7 +95,7 @@ data class RichText(val text: String, val lines: List<RichLine>, val marks: List
             spans = spans.flatMap { it.without(from, end) } + typing.filter { it != Mark.Link }.map { MarkSpan(from, end, it) }
         }
         val breaks = added.count { it == '\n' }
-        val merged = if (lastLine > firstLine && lineText.substring(0, from - startOf(firstLine)).isEmpty() && breaks == 0) lines[lastLine] else line
+        val merged = if (lastLine > firstLine && from == startOf(firstLine) && breaks == 0) lines[lastLine] else line
         // A new item goes on in the list; under a heading ordinary text starts.
         val after = when {
             breaks == 0 -> emptyList()
@@ -104,7 +105,8 @@ data class RichText(val text: String, val lines: List<RichLine>, val marks: List
         }
         val rows = lines.subList(0, firstLine) + merged + after + lines.subList(lastLine + 1, lines.size)
         val result = RichText(next, rows, spans.joined())
-        return result.shortcut(firstLine, from + added.length, added) ?: (result to null)
+        val end = from + added.length
+        return result.shortcut(firstLine, end, added) ?: (result to end.takeIf { input != next })
     }
 
     /** `- `, `1. `, `[] ` and `# ` typed at the start of plain text. */

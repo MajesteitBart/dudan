@@ -1,6 +1,5 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
-import android.annotation.SuppressLint
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -86,7 +85,6 @@ internal fun PageReader(api: HermesApi, file: OutboundAttachment, onClose: () ->
  * (not for pictures, frames, styles or a redirect), it can't read files or content, it keeps nothing, and a link
  * or form goes nowhere. The app gives it no bridge. Android draws it in its own sandboxed process.
  */
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun StaticPageView(html: String, modifier: Modifier) = AndroidView(
     factory = { context ->

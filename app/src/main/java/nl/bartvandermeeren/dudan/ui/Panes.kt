@@ -415,7 +415,7 @@ internal fun Modifier.paneColumn(max: Dp, onText: (was: Int, now: Int) -> Unit =
         val room = constraints.maxWidth
         val text = minOf(limit, pane?.goal?.dp?.roundToPx() ?: room)
         if (text != last[0]) {
-            if (last[0] != 0) Snapshot.withoutReadObservation { changed[0](last[0], text) }
+            if (last[0] > 0 && text > 0) Snapshot.withoutReadObservation { changed[0](last[0], text) }
             last[0] = text
         }
         val column = measurable.measure(constraints.exactly(minOf(limit, pane?.most?.dp?.roundToPx() ?: room)))

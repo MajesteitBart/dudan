@@ -50,6 +50,7 @@ data class Board(val frames: List<BoardFrame>) {
 
     companion object {
         private const val GAP = 80f
+        internal const val MAX_NAME = 120
         private const val MAX_FRAMES = 40
         private const val MAX_SHAPES = 500
         private const val MAX_SIZE = 10_000f
@@ -66,7 +67,7 @@ data class Board(val frames: List<BoardFrame>) {
                 val placed = row.map { frame ->
                     val width = frame.size("width", 390f)
                     val height = frame.size("height", 844f)
-                    BoardFrame(frame.string("name") ?: "Frame", left, top, width, height, color(frame.string("background")) ?: 0xFFFFFFFF,
+                    BoardFrame(frame.string("name")?.take(MAX_NAME) ?: "Frame", left, top, width, height, color(frame.string("background")) ?: 0xFFFFFFFF,
                         frame.nodes("shapes").take(MAX_SHAPES).mapNotNull(::shape)).also { left += width + GAP }
                 }
                 top += placed.maxOf { it.height } + GAP

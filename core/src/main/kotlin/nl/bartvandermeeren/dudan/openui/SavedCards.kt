@@ -307,7 +307,7 @@ object SavedCards {
             val edit = stored?.edit
             // The user wrote in a version, and the agent sent another. If it had seen the user's text it worked from that.
             // If not, or when there's no telling, the text stays and the newer version waits for the user.
-            val knew = edit != null && edit.told == edit.at && names.lastIndex > names.lastIndexOf(edit.seen)
+            val knew = edit != null && edit.told == edit.at && names.lastIndexOf(edit.seen) in 0 until names.lastIndex
             if (edit != null && at != list.lastIndex && !knew) {
                 val base = node(edit.source, id)?.let { revision(it, edit.source, true, edit) }
                 if (base != null) {
@@ -319,12 +319,11 @@ object SavedCards {
                     )
                 }
             }
-            var choices = if (at == list.lastIndex) list[at].second.let { version ->
-                val own = edit?.let { node(it.source, id)?.let { node -> revision(node, it.source, true, it) } }
-                (own ?: version).fill(checkNotNull(stored))
-            } else stored
+            // A restored edit's text slots belong to its own layout, even if a newer answer moved a control.
+            val own = edit?.takeIf { at == list.lastIndex }?.let { node(it.source, id)?.let { node -> revision(node, it.source, true, it) } }
+            val latest = own ?: list.last().second
+            var choices = if (at == list.lastIndex) latest.fill(checkNotNull(stored)) else stored
             for (i in at + 1 until list.size) choices = list[i].second.apply(choices, names[i])
-            val latest = list.last().second
             SavedCard(
                 id, latest.title, list.first().first, latest.source, checkNotNull(choices), latest.kind,
                 first = list.first().second.hash, accepted = list.mapTo(HashSet()) { it.second.hash },
@@ -356,7 +355,7 @@ object SavedCards {
                         current(card)?.let { put("current_content", it) }
                         if (card.choices.notes.isNotEmpty()) put("notes", JsonArray(card.choices.notes.takeLast(MAX_LISTED).map { note ->
                             buildJsonObject {
-                                put("frame", JsonPrimitive(note.frame))
+                                put("frame", JsonPrimitive(note.frame.take(Board.MAX_NAME)))
                                 put("x", JsonPrimitive(note.x.toInt()))
                                 put("y", JsonPrimitive(note.y.toInt()))
                                 put("text", JsonPrimitive(note.text.take(500)))
@@ -388,10 +387,14 @@ object SavedCards {
         })
     }
 
-    /** The choices of [cards] once their text has gone to the agent, for those where that is new. */
-    fun told(cards: Collection<SavedCard>): Map<String, CardChoices> = cards.filter { card ->
-        card.edit?.let { it.told != it.at } == true && current(card) != null
-    }.associate { card -> card.id to card.choices.copy(edit = card.edit?.let { it.copy(told = it.at, seen = card.latest) }) }
+    /** Match the document limit in [context]. A receipt only covers the exact edit in that request. */
+    fun told(cards: Collection<SavedCard>, saved: Map<String, CardChoices> = cards.associate { it.id to it.choices }): Map<String, CardChoices> =
+        cards.filter { it.isDocument }.takeLast(MAX_LISTED).mapNotNull { card ->
+            val edit = card.edit ?: return@mapNotNull null
+            val latest = saved[card.id] ?: return@mapNotNull null
+            if (latest.edit != edit || edit.told == edit.at || current(card) == null) return@mapNotNull null
+            card.id to latest.copy(edit = edit.copy(told = edit.at, seen = card.latest))
+        }.toMap()
 
     /** The ids of the cards, documents and designs in an answer. */
     fun idsIn(text: String): List<String> = revisions(CardReply("", text)).map { it.id }

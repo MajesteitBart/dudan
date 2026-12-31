@@ -356,7 +356,7 @@ internal fun FormatBar(draft: DocumentDraft, modifier: Modifier = Modifier, onAs
             GlassDropdownMenu(styles, { styles = false }) {
                 DropdownMenuItem(text = { Text(stringResource(Res.string.editor_text)) }, onClick = {
                     styles = false
-                    if (line?.kind == LineKind.Heading) draft.line(line)
+                    draft.line(RichLine())
                 })
                 for (level in 1..3) DropdownMenuItem(
                     text = { Text(stringResource(Res.string.editor_heading, level), style = when (level) { 1 -> MaterialTheme.typography.headlineSmall; 2 -> MaterialTheme.typography.titleLarge; else -> MaterialTheme.typography.titleMedium }) },

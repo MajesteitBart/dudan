@@ -1521,12 +1521,10 @@ class ChatEngine(
                 else if (turn.origin.device == TurnOrigin.Device.Phone && settings.phoneControl &&
                     turn.review == null && turn.runId == null && turn.batch?.body == null) UUID.randomUUID().toString() else null
                 turn.widgetTarget = reference?.let { it to settings.server }
-                // A review leaves the cards out: its request has to be the same from every device.
-                val cards = conversations[sessionId]?.value?.savedCards()?.values.orEmpty()
+                // Rejoining a run sends nothing. Reviews and retries use their own fixed request.
+                val cards = if (turn.runId == null && turn.review == null && turn.retry == null && turn.batch?.body == null)
+                    conversations[sessionId]?.value?.savedCards()?.values.orEmpty() else emptyList()
                 val instructions = TurnInstructions.build(turn.origin, settings.phoneControl, rich, settings.speechLanguage, reference, cards)
-                // From here on a new version from the agent can only be one that knew the user's text. A request that goes out
-                // again as it was, and a review, don't have today's text in them.
-                if (rich && !turn.origin.spoken && turn.review == null && turn.retry == null && turn.batch?.body == null) SavedCards.told(cards).takeIf { it.isNotEmpty() }?.let { writeCards(sessionId, cardChoices(sessionId) + it) }
                 suspend fun requestInstructions(): String {
                     val base = withSkills(instructions, turn.text)
                     val replay = turn.replay ?: return base
@@ -1594,6 +1592,7 @@ class ChatEngine(
                 } else {
                     turn.client.sessionChatStream(sessionId, multimodalMessage(turn.input, turn.images), model, requestInstructions())
                 }
+                var confirmEdits = rich && !turn.origin.spoken && cards.any { it.edit != null }
                 var sawTerminal = false
                 events.takeWhile { event ->
                     if (turn.batch != null && !turn.admitted) {
@@ -1636,6 +1635,14 @@ class ChatEngine(
                             sawTerminal = true
                             return@takeWhile false
                         }
+                    }
+                    // A rejected request never saw the text. Keep any edits made while waiting for the first event.
+                    if (confirmEdits && turns[sessionId] === turn && event !is AgentEvent.Failed &&
+                        event !is AgentEvent.StreamClosed && (event !is AgentEvent.Finished || event.outcome == RunOutcome.Completed)) {
+                        confirmEdits = false
+                        val now = cardChoices(sessionId)
+                        val seen = SavedCards.told(cards, now)
+                        if (seen.isNotEmpty()) writeCards(sessionId, now + seen)
                     }
                     if (!turn.usesRuns && event is AgentEvent.RunStarted && event.runId != null) turn.runId = event.runId
                     if (event is AgentEvent.Finished || event is AgentEvent.Failed) sawTerminal = true

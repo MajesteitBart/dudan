@@ -15,6 +15,13 @@ class ChatLibraryTest {
     private fun row(json: String) = HermesMessage.from(HermesJson.parseToJsonElement(json).jsonObject)
     private fun MockWebServer.json(value: String) = enqueue(MockResponse().setBody(value))
 
+    @Test fun appChatsStayInTheLibraryWhenOtherChannelsAreHidden() {
+        fun chat(source: String?) = SessionSummary("chat", null, null, source, null, null, false, 1)
+        for (source in listOf("api_server", "dudan", null)) assertTrue(chat(source).inLibrary(false))
+        assertFalse(chat("telegram").inLibrary(false))
+        assertTrue(chat("telegram").inLibrary(true))
+    }
+
     @Test fun matchesSkillNamesAndKeepsDraft() {
         val skill = SkillInfo("cloud-ops", "Inspect storage", "Dev tools")
         assertTrue(matchesWords("  \$Cloud storage ", skill.name, skill.description))
@@ -141,7 +148,11 @@ class ChatLibraryTest {
     @Test fun oneRecentPhotoDoesNotHideTheFourthChatsDocument() = runBlocking {
         MockWebServer().use { server ->
             val answers = mutableListOf<LibraryReply>()
-            val pager = LibraryPager(api(server), null, "Untitled") { answers += it }
+            val caller = Thread.currentThread()
+            val pager = LibraryPager(api(server), null, "Untitled") {
+                assertEquals(caller, Thread.currentThread())
+                answers += it
+            }
             server.json("""{"data":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}]}""")
             server.json("""{"pagination":{"order":"latest"},"data":[{"id":"p","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,abc"}]}]}""")
             repeat(2) { server.json("""{"pagination":{"order":"latest"},"data":[]}""") }

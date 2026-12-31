@@ -39,14 +39,15 @@ class LibraryPagingTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val url = request.requestUrl!!
                 val body = when (url.encodedPath) {
-                    "/api/sessions" -> """{"data":[{"id":"recent","last_active":3},{"id":"older","last_active":2}]}"""
+                    "/api/sessions" -> """{"data":[{"id":"recent","last_active":3},{"id":"older","last_active":2,"source":"dudan"}]}"""
                     "/api/sessions/recent/messages" -> """{"pagination":{"order":"latest"},"data":[$files]}"""
                     "/api/sessions/older/messages" -> {
                         // Only the library reads pages of 40. Fail its first read so we can test retry.
                         if (url.queryParameter("limit") == "40" && olderReads.incrementAndGet() == 1) {
                             return MockResponse().setResponseCode(503)
                         }
-                        """{"pagination":{"order":"latest"},"data":[{"id":"21","role":"assistant","content":"```openui-lang\nroot = Document(\"trip\", \"Trip notes\", \"Take the train\")\n```"}]}"""
+                        val title = if (url.queryParameter("limit") == "40") "Trip notes" else "Updated trip notes"
+                        """{"pagination":{"order":"latest"},"data":[{"id":"21","role":"assistant","content":"```openui-lang\nroot = Document(\"trip\", \"$title\", \"Take the train\")\n```"}]}"""
                     }
                     else -> "{}"
                 }
@@ -95,6 +96,16 @@ class LibraryPagingTest {
             grid.performMouseInput { moveTo(center); scroll(80f) }
             waitForText("21", substring = false)
             assertEquals(3, olderReads.get())
+
+            // Booper returns "dudan" for app chats. The open chat can be ahead of the cached page.
+            runOnIdle {
+                vm.screen = Screen.Chat
+                vm.engine.load("older", force = true)
+            }
+            waitUntil(timeoutMillis = 5_000) { vm.engine.conversation("older").value.savedCards()["trip"]?.title == "Updated trip notes" }
+            runOnIdle { vm.screen = Screen.Library }
+            onNodeWithText("Documents").performClick()
+            waitUntil { onAllNodes(hasContentDescription("Updated trip notes,", substring = true)).fetchSemanticsNodes().isNotEmpty() }
         } finally {
             scope.cancel()
             server.shutdown()

@@ -6,27 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.staggeredgrid.*
-import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
-import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
-import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
-import androidx.compose.foundation.lazy.staggeredgrid.items
-import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.selection.selectable
@@ -41,22 +24,7 @@ import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -179,7 +147,7 @@ internal class ByteBudgetCache<K, V>(private val maxBytes: Int, private val byte
 
 /** Where the user is in the library. It stays when they go to a chat and come back. */
 @Stable
-internal class LibraryView {
+internal class LibraryView(val source: String?) {
     var query by mutableStateOf("")
     var filter by mutableIntStateOf(0)
     /** Only what is from this chat. */
@@ -237,7 +205,10 @@ internal fun LibraryScreen(vm: MainViewModel, settings: AppSettings, thisChat: B
             .also { vm.library = it }
     }
     val images = cache.images
-    val view = remember(chat) { vm.libraryViews.getOrPut(chat?.first) { LibraryView() } }
+    val view = remember(settings.server, source, chat) {
+        vm.libraryViews[chat?.first]?.takeIf { it.source == source }
+            ?: LibraryView(source).also { vm.libraryViews[chat?.first] = it }
+    }
     var request by remember(cache) { mutableIntStateOf(0) }
     var checking by remember(cache) { mutableStateOf(!cache.loaded) }
     var failed by remember(cache) { mutableStateOf(false) }
@@ -267,7 +238,8 @@ internal fun LibraryScreen(vm: MainViewModel, settings: AppSettings, thisChat: B
     LaunchedEffect(cache, cache.replies.size, changes, current.messages.size, current.isBusy) {
         val found = cache.replies.values.toList()
         // Chats in memory can be ahead of what was read. Only the ones this list shows count.
-        val eligible = if (chat != null) setOf(chat.first) else vm.sessions.value.items.mapTo(HashSet()) { it.id }
+        val eligible = if (chat != null) setOf(chat.first) else vm.sessions.value.items
+            .filter { it.inLibrary(settings.showAllChannels) }.mapTo(HashSet()) { it.id }
         val loaded = vm.engine.loadedCards().filterKeys { it in eligible }
         view.artifacts = withContext(Dispatchers.Default) { libraryArtifacts(found, vm.engine::storedChoices, loaded) }
     }
@@ -613,8 +585,6 @@ internal fun OlderFileMessage(vm: MainViewModel, settings: AppSettings, file: Li
     }
 }
 
-private fun LibraryFile.video() = Media.Video(name.orEmpty()) { null }
-
 @Composable
 private fun LibraryFile.label() = name?.ifBlank { null } ?: stringResource(Res.string.library_photo)
 
@@ -640,7 +610,6 @@ private fun LibraryImage(
     images: LibraryImages,
     file: LibraryFile,
     full: Boolean = false,
-    gallery: Boolean = false,
     onUse: AcceptPhoto? = null,
 ) {
     var loading by remember(file) { mutableStateOf(true) }
@@ -676,8 +645,6 @@ private fun LibraryImage(
     val ratio = image?.let { it.width.toFloat() / it.height.coerceAtLeast(1) } ?: images.ratios[file.key] ?: 1f
     val frame = when {
         full -> Modifier.heightIn(max = 520.dp).aspectRatio(ratio).clip(RoundedCornerShape(14.dp))
-        // Bound unusually tall screenshots and panoramas in the grid only.
-        gallery -> Modifier.fillMaxWidth().aspectRatio(ratio.coerceIn(0.4f, 2.5f))
         else -> Modifier.fillMaxSize()
     }
     var expanded by remember(file) { mutableStateOf(false) }

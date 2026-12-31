@@ -261,6 +261,7 @@ class SavedCardTurnsTest {
     private val runs = CopyOnWriteArrayList<JsonObject>()
     private val requests = CopyOnWriteArrayList<String>()
     private val answers = ArrayDeque<String>()
+    private var refusal: String? = null
     /** Keeps a reply coming until the test lets it end. */
     private var hold: CountDownLatch? = null
     /** Session id to its saved rows, as the server returns them after a restart. */
@@ -270,7 +271,8 @@ class SavedCardTurnsTest {
     private class Disk : FollowUpStore {
         val cards = mutableMapOf<String, String>()
         var full = false
-        override fun read(sessionId: String): FollowUpQueue? = null
+        var active: FollowUpQueue? = null
+        override fun read(sessionId: String): FollowUpQueue? = active
         override fun write(sessionId: String, queue: FollowUpQueue) = true
         override fun readCards(sessionId: String) = cards[sessionId]?.let { Json.decodeFromString<Map<String, CardChoices>>(it) }.orEmpty()
         override fun writeCards(sessionId: String, cards: Map<String, CardChoices>): Boolean {
@@ -288,11 +290,15 @@ class SavedCardTurnsTest {
                 requests += "${request.method} $path"
                 return when {
                     path == "/v1/runs" -> {
+                        if (refusal == "http") return MockResponse().setResponseCode(400)
                         runs += Json.parseToJsonElement(request.body.readUtf8()).jsonObject
                         MockResponse().setBody("""{"run_id":"r${runs.size}"}""")
                     }
+                    path.endsWith("/events") && refusal == "run.failed" -> MockResponse().setHeader("Content-Type", "text/event-stream")
+                        .setBody("data: {\"event\":\"run.failed\",\"error\":\"declined\"}\n\n")
                     path.endsWith("/events") -> hold?.await(8, TimeUnit.SECONDS).let { MockResponse() }.setHeader("Content-Type", "text/event-stream").setBody(
                         "data: " + buildJsonObject { put("event", JsonPrimitive("run.completed")); put("output", JsonPrimitive(answers.removeFirst())) } + "\n\n")
+                    path == "/v1/runs/pending" -> MockResponse().setBody("""{"run_id":"pending","status":"running"}""")
                     path.startsWith("/v1/runs/") -> MockResponse().setBody("""{"run_id":"${path.split("/")[3]}","status":"completed"}""")
                     path.endsWith("/messages") -> MockResponse().setBody(
                         """{"data":[""" + history[path.split("/")[3]].orEmpty().mapIndexed { i, (role, text) ->
@@ -364,6 +370,37 @@ class SavedCardTurnsTest {
         withContext(dispatcher) { changeCard(id, "plan") { it.edited(mapOf(0 to text), System.currentTimeMillis()) } }
 
     private fun ChatEngine.plan(id: String) = conversation(id).value.savedCards().getValue("plan")
+
+    @Test fun aRejectedMessageLeavesTheEditUnseen() = checkRefusal("http")
+
+    @Test fun anImmediateRunFailureLeavesTheEditUnseen() = checkRefusal("run.failed")
+
+    private fun checkRefusal(reason: String) = runBlocking {
+        val engine = engine()
+        val id = withContext(dispatcher) { engine.startNew() }
+        engine.ask(id, "a plan", document("Old."))
+        assertTrue(engine.write(id, "Mine."))
+        refusal = reason
+        assertTrue(withContext(dispatcher) { engine.send(id, "revise") })
+        withTimeout(8000) { engine.conversation(id).first { !it.isBusy && it.messages.size == 4 } }
+        assertEquals(0L, disk.readCards(id).getValue("plan").edit?.told)
+    }
+
+    @Test fun reconnectingToAnExistingRunDoesNotSendOrReplaceLocalEdits() = runBlocking {
+        val id = "trip"
+        val original = document("Old.")
+        history[id] = listOf("user" to "a plan", "assistant" to original, "user" to "revise")
+        val plan = SavedCards.resolve(listOf(CardReply("2", original)), emptyMap()).getValue("plan")
+        disk.writeCards(id, mapOf("plan" to plan.edited(mapOf(0 to "Mine."), 10)))
+        disk.active = FollowUpQueue(runId = "pending")
+        val late = document("Already on the way.")
+        answers += late
+        val restarted = engine()
+        withContext(dispatcher) { restarted.load(id) }
+        withTimeout(8000) { restarted.conversation(id).first { !it.isBusy && it.messages.lastOrNull()?.text == late } }
+        assertTrue(runs.isEmpty())
+        assertEquals("Mine." to true, restarted.plan(id).texts()[0] to restarted.plan(id).newer)
+    }
 
     @Test fun whatTheUserWroteGoesWithTheNextMessageAndALateAnswerDoesNotReplaceIt() = runBlocking {
         val engine = engine()

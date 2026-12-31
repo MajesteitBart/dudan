@@ -110,7 +110,7 @@ internal class LibraryCache(
 
 /** Where the user is in the library. It stays when they go to a chat and come back. */
 @Stable
-internal class LibraryView {
+internal class LibraryView(val source: String?) {
     var query by mutableStateOf("")
     var filter by mutableIntStateOf(0)
     /** Only what is from this chat. */
@@ -172,7 +172,10 @@ internal fun LibraryScreen(vm: MainViewModel, settings: AppSettings, thisChat: B
             .also { vm.library = it }
     }
     val images = cache.images
-    val view = remember(chat) { vm.libraryViews.getOrPut(chat?.first) { LibraryView() } }
+    val view = remember(settings.server, source, chat) {
+        vm.libraryViews[chat?.first]?.takeIf { it.source == source }
+            ?: LibraryView(source).also { vm.libraryViews[chat?.first] = it }
+    }
     var request by remember(cache) { mutableIntStateOf(0) }
     var checking by remember(cache) { mutableStateOf(!cache.loaded) }
     var failed by remember(cache) { mutableStateOf(false) }
@@ -202,7 +205,8 @@ internal fun LibraryScreen(vm: MainViewModel, settings: AppSettings, thisChat: B
     LaunchedEffect(cache, cache.replies.size, changes, current.messages.size, current.isBusy) {
         val found = cache.replies.values.toList()
         // Chats in memory can be ahead of what was read. Only the ones this list shows count.
-        val eligible = if (chat != null) setOf(chat.first) else vm.sessions.value.items.mapTo(HashSet()) { it.id }
+        val eligible = if (chat != null) setOf(chat.first) else vm.sessions.value.items
+            .filter { it.inLibrary(settings.showAllChannels) }.mapTo(HashSet()) { it.id }
         val loaded = vm.engine.loadedCards().filterKeys { it in eligible }
         view.artifacts = withContext(Dispatchers.Default) { libraryArtifacts(found, vm.engine::storedChoices, loaded) }
     }
@@ -563,7 +567,7 @@ private fun LibraryIcon(file: LibraryFile) {
 }
 
 @Composable
-private fun LibraryImage(images: LibraryImages, file: LibraryFile, full: Boolean = false, gallery: Boolean = false) {
+private fun LibraryImage(images: LibraryImages, file: LibraryFile, full: Boolean = false) {
     val context = LocalContext.current
     var loading by remember(file) { mutableStateOf(true) }
     var bitmap by remember(file) { mutableStateOf(if (full) null else images.previews.get(file.key)) }
@@ -598,8 +602,6 @@ private fun LibraryImage(images: LibraryImages, file: LibraryFile, full: Boolean
     val ratio = image?.let { it.width.toFloat() / it.height } ?: images.ratios[file.key] ?: 1f
     val frame = when {
         full -> Modifier.heightIn(max = 520.dp).aspectRatio(ratio).clip(RoundedCornerShape(14.dp))
-        // Bound unusually tall screenshots and panoramas in the grid only.
-        gallery -> Modifier.fillMaxWidth().aspectRatio(ratio.coerceIn(0.4f, 2.5f))
         else -> Modifier.fillMaxSize()
     }
     var expanded by remember(file) { mutableStateOf(false) }

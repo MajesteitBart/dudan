@@ -17,6 +17,13 @@ class RichTextTest {
     private fun type(from: RichText, at: Int, added: String, typing: Set<Mark>? = null) =
         from.edit(from.text.substring(0, at) + added + from.text.substring(at), at, typing).first
 
+    @Test fun pastingWindowsAndMacLineBreaksKeepsTheCaretBeforeTheSuffix() {
+        val (pasted, caret) = rich("ab").edit("a1\r\n2\r3b", 1)
+        assertEquals("a1\n2\n3b", pasted.text)
+        assertEquals(6, caret)
+        assertEquals("a12\n\n3b", pasted.edit("a12\n3b", 2).first.toMarkdown())
+    }
+
     @Test fun formattedTextReadsBackAsItWasWritten() {
         for (markdown in listOf(
             "# Plan\n\nFirst **bold and *both* here**, then `code_x` and ~~gone~~.",

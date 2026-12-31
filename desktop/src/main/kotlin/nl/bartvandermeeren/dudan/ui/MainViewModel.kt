@@ -776,6 +776,12 @@ class MainViewModel internal constructor(
                 if (followUps.account != account || s.harness != Harness.Booper) liveHandoff.reset()
                 followUps.account = account
                 if (previousServer != s.server) marks.use(s.server.placementAccount(), s.pairedRelay)
+                if (previousServer != null && (!s.isConfigured || previousServer != s.server)) {
+                    library = null
+                    libraryViews.clear()
+                    drafts.clear()
+                    openDocument = null
+                }
                 if (!s.isConfigured) {
                     if (previousServer != null) engine.reset()
                     previousServer = null
@@ -800,10 +806,6 @@ class MainViewModel internal constructor(
                     quotes.clear()
                     fileTarget = null
                     taskResultTarget = null
-                    library = null
-                    libraryViews.clear()
-                    drafts.clear()
-                    openDocument = null
                     browseTargets.clear()
                     flushDrafts()
                     _currentId.value = engine.startNew()

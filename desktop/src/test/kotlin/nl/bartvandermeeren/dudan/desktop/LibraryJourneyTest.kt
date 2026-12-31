@@ -84,6 +84,30 @@ class LibraryJourneyTest {
     private fun ComposeUiTest.writing() = onAllNodes(hasContentDescription("Document") and hasSetTextAction())[0]
     private fun ComposeUiTest.written() = writing().fetchSemanticsNode().config[SemanticsProperties.EditableText].text
 
+    @Test fun tappingTheListPreviewOpensItWithoutTickingAnItem() = runDesktopComposeUiTest(width = 1180, height = 900) {
+        val vm = start()
+        ask(vm, "Groceries please", "Here's your list.")
+        runBlocking { vm.store.setShowAllChannels(true) }
+        waitUntil { vm.settings.value.showAllChannels }
+        runOnIdle { vm.screen = Screen.Library }
+        waitUntil(timeoutMillis = 15_000) { onAllNodes(card("Groceries")).fetchSemanticsNodes().isNotEmpty() }
+        val tile = onAllNodes(card("Groceries"))[0]
+        // Tap the first checkbox in the thumbnail, not the label below the preview.
+        tile.performTouchInput { click(Offset(28f, 50f)) }
+        waitForIdle()
+        tile.assertIsSelected()
+        onAllNodes(isToggleable())[0].assertIsOff()
+        shot("library-list-open")
+
+        // Narrowing the list of visible chats must discard the previous selection.
+        runBlocking { vm.store.setShowAllChannels(false) }
+        waitForText("Choose something to open it here.")
+        waitUntil { onAllNodes(card("Groceries")).fetchSemanticsNodes().isNotEmpty() }
+        tile.assertIsNotSelected()
+        runBlocking { vm.store.saveSetup("", "", "Alex", "Nova") }
+        waitUntil { !vm.settings.value.isConfigured && vm.libraryViews.isEmpty() && vm.library == null }
+    }
+
     @Test
     fun whatTheUserWritesStaysAndTheAgentWorksFromIt() {
         lateinit var chat: String
