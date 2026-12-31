@@ -359,16 +359,19 @@ function acceptQuote(target, quote) {
       (quote.whole ? text !== quote.excerpt : !text.includes(quote.excerpt))) return false;
   if (source !== target) {
     if (target.messages.length) return false;
-    target.meta.title ||= quote.excerpt.split("\n")[0].slice(0, 60).replace(/[?.]$/, "") || quote.excerpt;
+    target.fromReply = true;
     (row.links ??= new Set()).add(target.meta.id);
   }
   return true;
 }
 
+/** Booper links to a chat without a name by its first message. */
+const nameOf = ({ meta, messages }) => meta.title || textOf(messages.find((m) => m.role === "user")?.content ?? "").slice(0, 120) || meta.id;
+
 function transcriptRow({ links, quote, ...row }) {
   if (quote && sessions.has(quote.session_id)) row.quote = quote;
   if (links) {
-    row.linked_chats = [...links].filter((id) => sessions.has(id)).map((id) => ({ session_id: id, title: sessions.get(id).meta.title }));
+    row.linked_chats = [...links].filter((id) => sessions.has(id)).map((id) => ({ session_id: id, title: nameOf(sessions.get(id)) }));
   }
   return row;
 }
@@ -531,10 +534,15 @@ async function reviewTurn(session, emit, t0) {
   return { status: "completed", output: out };
 }
 
+/** Hermes names a chat after its first question. Booper leaves one that starts with a reply unnamed. */
+function fillTitle({ meta, messages, fromReply }) {
+  if (!fromReply) meta.title ||= textOf(messages.find((m) => m.role === "user")?.content ?? "").slice(0, 40);
+}
+
 function touch(session) {
   session.meta.last_active = now();
   session.meta.message_count = session.messages.length;
-  if (!session.meta.title) session.meta.title = textOf(session.messages.find((m) => m.role === "user")?.content ?? "").slice(0, 40);
+  fillTitle(session);
 }
 
 function finish(session, out, t0) {
@@ -546,7 +554,7 @@ function finish(session, out, t0) {
   );
   session.meta.last_active = t;
   session.meta.message_count = session.messages.length;
-  if (!session.meta.title) session.meta.title = textOf(session.messages.find((m) => m.role === "user")?.content ?? "").slice(0, 40);
+  fillTitle(session);
 }
 
 function sse(res, headers = {}) {

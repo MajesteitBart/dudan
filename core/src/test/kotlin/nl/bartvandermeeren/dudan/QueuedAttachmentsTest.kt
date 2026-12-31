@@ -351,7 +351,8 @@ class QueuedAttachmentsTest {
         settings = settings.copy(richReplies = !settings.richReplies)
         withContext(dispatcher) { engine.retry(id) }
         engine.waitFor(id, "answer 2")
-        assertEquals("Explain the decision", Json.parseToJsonElement(creations.single()).jsonObject["title"]?.jsonPrimitive?.content)
+        // A stored name would keep the server from finding a better one.
+        assertFalse("title" in Json.parseToJsonElement(creations.single()).jsonObject)
         assertFalse("Private wording" in creations.single())
         assertEquals(2, turns.size)
         assertTrue(!turns.first().second.isNullOrBlank())

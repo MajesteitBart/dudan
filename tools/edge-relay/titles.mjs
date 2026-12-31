@@ -24,7 +24,7 @@ function plain(value) {
 const beginning = (id, read) => read(`/api/sessions/${id}/messages?order=oldest&limit=20`, 8 << 20);
 
 // Greetings, thanks and "can you help me?" say nothing about the subject, however many of them open a chat.
-const filler = /^(?:(?:hey|hi|hello|hallo|hoi|hai|good (?:morning|afternoon|evening)|goe(?:de|ie)(?:morgen|middag|navond)|clark|ok(?:ay|é|e)?|yes|no|ja|nee|thanks|thank you|bedankt|dank ?je(?: ?wel)?|please|alsjeblieft|how are you(?: doing)?(?: today)?|hoe (?:gaat|is) het(?: met (?:je|jou))?(?: vandaag)?|are you there|ben je er(?: al)?|test(?:ing)?|(?:can|could) you help(?: me)?(?: with (?:something|a question))?|kun je (?:me |mij )?(?:even )?(?:ergens mee )?helpen(?: met iets| ergens mee)?|i have a question|ik heb een vraag(?:je)?)(?![\p{L}\p{N}])[\s\p{P}\p{S}]*)+/iu;
+const filler = /^(?:(?:hey|hi|hello|hallo|hoi|hai|good (?:morning|afternoon|evening)|goe(?:de|ie)(?:morgen|middag|navond)|clark|ok(?:ay|é|e)?|yes|no|ja|nee|thanks|thank you|bedankt|dank ?je(?: ?wel)?|please|alsjeblieft|how are you(?: doing)?(?: today)?|hoe (?:gaat|is) het(?: met (?:je|jou))?(?: vandaag)?|are you there|ben je er(?: al)?|test(?:ing)?|(?:can|could) you help(?: me)?(?: with (?:something|a question))?|kun je (?:me |mij )?(?:even )?(?:ergens mee )?helpen(?: met iets| ergens mee)?|i have a question|ik heb een vraag(?:je)?|(?:great|perfect|awesome|sounds good|good idea|prima|super|goed idee|klinkt goed|doe maar)(?=\s*(?:[,.!…\p{S}]|$)))(?![\p{L}\p{N}])[\s\p{P}\p{S}]*)+/iu;
 const meaningful = text => (text.replace(filler, "").match(/\p{L}/gu)?.length ?? 0) >= 5;
 
 /** How a chat began, once its owner said what it is about: at most two questions, each with the start of its answer. */

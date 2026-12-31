@@ -56,6 +56,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.chat.UiMessage
 import nl.bartvandermeeren.dudan.ui.MainViewModel
@@ -125,18 +126,23 @@ internal fun ReplyLinks(
             }
         }
         CompositionLocalProvider(LocalMessageReplies provides replies, content = content)
-        message.linkedChats.forEach { link ->
-            Row(
-                Modifier.padding(horizontal = 24.dp).clip(RoundedCornerShape(12.dp))
-                    .clickable(role = Role.Button) { vm.openLinkedChat(link.sessionId, position()) }
-                    .heightIn(min = 48.dp).padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(link.title.ifBlank { stringResource(R.string.new_chat) }, color = accent,
-                    style = MaterialTheme.typography.labelLarge, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = accent, modifier = Modifier.size(18.dp))
+        if (message.linkedChats.isNotEmpty()) {
+            val sessions by vm.sessions.collectAsStateWithLifecycle()
+            message.linkedChats.forEach { link ->
+                // The server only knows stored names. Show the one from the chat list.
+                val name = sessions.items.firstOrNull { it.id == link.sessionId }?.displayTitle ?: link.title
+                Row(
+                    Modifier.padding(horizontal = 24.dp).clip(RoundedCornerShape(12.dp))
+                        .clickable(role = Role.Button) { vm.openLinkedChat(link.sessionId, position()) }
+                        .heightIn(min = 48.dp).padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(name.ifBlank { stringResource(R.string.new_chat) }, color = accent,
+                        style = MaterialTheme.typography.labelLarge, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = accent, modifier = Modifier.size(18.dp))
+                }
             }
         }
     }

@@ -114,7 +114,7 @@ To check availability without starting a call, tap the phone in a new chat on a 
 
 ### Chat titles
 
-The local title model names each chat nobody named, in the language of the conversation. It reads at most two questions from the first 20 messages, each with the start of its answer. Greetings don't count, so a chat that opens with “Hey Clark” gets its title after you say what it is about. That title stays, also when the talk moves on, and every device in `DUDAN_TITLE_DEVICES` sees the same one. Titles from before this rule are replaced one by one as their chats are listed, and stay up until then. A name you gave a chat always wins, however short.
+The local title model names each chat nobody named, in the language of the conversation. It reads at most two questions from the first 20 messages, each with the start of its answer. Greetings don't count, so a chat that opens with “Hey Clark”, or with “Great!” as a reply, gets its title after you say what it is about. That title stays, also when the talk moves on, and every device in `DUDAN_TITLE_DEVICES` sees the same one. Titles from before this rule are replaced one by one as their chats are listed, and stay up until then. A name you gave a chat always wins, however short.
 
 To rename chats from a paired device, add its ID to `DUDAN_RENAME_DEVICES` and restart the relay. It accepts `PATCH /api/sessions/{id}` with a `title` of up to 200 characters and nothing else, for chats in this profile that aren't deleted. A name on a scheduled task's chat doesn't change the task. Without the setting, the app says that the chat couldn't be renamed and keeps the old name.
 

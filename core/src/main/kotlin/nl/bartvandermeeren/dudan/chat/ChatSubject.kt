@@ -17,7 +17,9 @@ object ChatSubject {
             """ok(?:ay|é|e)?|yes|no|ja|nee|thanks|thank you|bedankt|dank ?je(?: ?wel)?|please|alsjeblieft|how are you(?: doing)?(?: today)?|""" +
             """hoe (?:gaat|is) het(?: met (?:je|jou))?(?: vandaag)?|are you there|ben je er(?: al)?|test(?:ing)?|""" +
             """(?:can|could) you help(?: me)?(?: with (?:something|a question))?|""" +
-            """kun je (?:me |mij )?(?:even )?(?:ergens mee )?helpen(?: met iets| ergens mee)?|i have a question|ik heb een vraag(?:je)?)""" +
+            """kun je (?:me |mij )?(?:even )?(?:ergens mee )?helpen(?: met iets| ergens mee)?|i have a question|ik heb een vraag(?:je)?|""" +
+            // Only by themselves: "Great Britain" and "Perfect gift" are subjects.
+            """(?:great|perfect|awesome|sounds good|good idea|prima|super|goed idee|klinkt goed|doe maar)(?=\s*(?:[,.!…\p{S}]|$)))""" +
             """(?![\p{L}\p{N}])[\s\p{P}\p{S}]*)+""", RegexOption.IGNORE_CASE,
     )
     private val request = Regex(
