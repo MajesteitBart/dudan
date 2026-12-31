@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import nl.bartvandermeeren.dudan.data.AttachmentNotes
 import nl.bartvandermeeren.dudan.data.FileRef
 import nl.bartvandermeeren.dudan.data.MessageQuote
+import nl.bartvandermeeren.dudan.openui.CardChoices
 
 /*
  * A message typed while the agent is still working on a turn waits in [FollowUpQueue] until the user steers it into the
@@ -56,6 +57,10 @@ interface FollowUpStore {
     fun write(sessionId: String, queue: FollowUpQueue): Boolean
     /** Where this chat keeps the photos of its queue. Null keeps them in memory only. */
     fun images(sessionId: String): FollowUpImages? = null
+    /** What the user ticked in this chat's saved cards, by card id. */
+    fun readCards(sessionId: String): Map<String, CardChoices> = emptyMap()
+    /** Persists [cards] durably and returns false if storage fails. */
+    fun writeCards(sessionId: String, cards: Map<String, CardChoices>): Boolean = true
 }
 
 /** [PhotoMissing]: a photo can't be read back, and its message never goes out without it. */

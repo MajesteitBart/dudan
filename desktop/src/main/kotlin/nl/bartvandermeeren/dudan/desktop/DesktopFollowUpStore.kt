@@ -11,13 +11,15 @@ import kotlinx.serialization.json.Json
 import nl.bartvandermeeren.dudan.chat.FollowUpImages
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.chat.FollowUpStore
+import nl.bartvandermeeren.dudan.openui.CardChoices
 
-/** DPAPI-encrypted follow-ups and draft text, separated by account and chat. Never stores the bearer. */
+/** DPAPI-encrypted follow-ups, card choices and draft text, separated by account and chat. Never stores the bearer. */
 class DesktopFollowUpStore(private val dir: File) : FollowUpStore {
     @Serializable
     private data class Stored(
         val queues: Map<String, String> = emptyMap(),
         val drafts: Map<String, String> = emptyMap(),
+        val cards: Map<String, String> = emptyMap(),
     )
 
     private val file = File(dir, "followups.json")
@@ -54,12 +56,12 @@ class DesktopFollowUpStore(private val dir: File) : FollowUpStore {
         flush()
     }
 
-    /** Removes both queue and draft entries for a deleted chat. */
+    /** Removes the queue, card and draft entries for a deleted chat. */
     @Synchronized
     fun forget(sessionId: String) {
         val k = key(sessionId)
         val dk = "draft:$k"
-        val next = stored.copy(queues = stored.queues - k, drafts = stored.drafts - dk - "$dk:reply")
+        val next = stored.copy(queues = stored.queues - k, drafts = stored.drafts - dk - "$dk:reply", cards = stored.cards - k)
         if (next != stored) {
             stored = next
             dirty = true
@@ -83,6 +85,18 @@ class DesktopFollowUpStore(private val dir: File) : FollowUpStore {
             val encoded = json.encodeToString(FollowUpQueue.serializer(), queue)
             stored.copy(queues = stored.queues + (k to protect(encoded)))
         }
+        if (next == stored && !dirty) true else persist(next)
+    }.getOrDefault(false)
+
+    override fun readCards(sessionId: String): Map<String, CardChoices> {
+        val plain = stored.cards[key(sessionId)]?.let(::unprotect).orEmpty()
+        return runCatching { json.decodeFromString<Map<String, CardChoices>>(plain) }.getOrDefault(emptyMap())
+    }
+
+    @Synchronized
+    override fun writeCards(sessionId: String, cards: Map<String, CardChoices>): Boolean = runCatching {
+        val k = key(sessionId)
+        val next = stored.copy(cards = if (cards.isEmpty()) stored.cards - k else stored.cards + (k to protect(json.encodeToString(cards))))
         if (next == stored && !dirty) true else persist(next)
     }.getOrDefault(false)
 

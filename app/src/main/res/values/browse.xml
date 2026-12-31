@@ -25,7 +25,7 @@
     <string name="library_latest">Latest messages</string>
     <string name="library_moved">The original message may have moved. Refresh the file list to find it again.</string>
     <string name="task_short">Tasks</string>
-    <string name="library_title">Files and photos</string>
+    <string name="library_title">Library</string>
     <string name="library_chat">In this chat</string>
     <string name="library_scope">All chats</string>
     <string name="library_search">Search files and chats</string>
@@ -34,6 +34,7 @@
     <string name="library_recent">Recent history</string>
     <string name="library_no_recent">No matches in the history loaded so far.</string>
     <string name="library_load_more">Load more history</string>
+    <string name="library_loading_more">Loading older messages…</string>
     <string name="skill_summary_only">This connection only provides a description.</string>
     <string name="library_empty">No files or photos in these chats yet.</string>
     <string name="library_partial">Some history couldn’t load. The list may be incomplete.</string>

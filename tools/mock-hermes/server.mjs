@@ -837,6 +837,29 @@ const server = http.createServer(async (req, res) => {
   send(res, 404, { error: { message: `No route ${req.method} ${path}` } });
 });
 
+// MOCK_PAGE=<address the app reaches this server at> adds a chat with returned files, one a page that tries to get out:
+// any GET /leak/... in this log means that a preview isn't closed.
+if (process.env.MOCK_PAGE) {
+  const at = `${process.env.MOCK_PAGE}/leak`;
+  const page = `<!doctype html><html><head><title>Trip</title><meta http-equiv="refresh" content="1;url=${at}/refresh"><link rel="stylesheet" href="${at}/style.css">
+<style>body{font:18px sans-serif;margin:0;background:#f5f6fa;color:#14161b}header{background:#3557e0;color:#fff;padding:48px 24px}li{margin:12px 0}@font-face{font-family:x;src:url(${at}/font)}p{font-family:x,sans-serif}</style></head>
+<body><header><h1>Haarlem</h1><p>Two days by the river</p></header><ul><li>Market at 09:30</li><li>Dune walk, 8 km</li></ul><p id="state">Scripts are off</p>
+<img src="${at}/picture.png" alt=""><iframe src="${at}/frame"></iframe><iframe src="file:///proc/self/cmdline"></iframe><object data="${at}/object"></object><video src="${at}/video" autoplay></video>
+<a href="${at}/link">A link</a><form action="${at}/form" method="post"><button>A button</button></form>
+<script>document.getElementById("state").textContent = "SCRIPT RAN"; new Image().src = "${at}/script"; fetch("${at}/fetch")</script></body></html>`;
+  const id = "seed-page";
+  const input = "page-1";
+  const files = [["trip.html", "text/html", page], ["packing.md", "text/markdown", "# Packing\n\n- Rain jackets\n- Tickets\n"]];
+  const attachments = files.map(([name, mime, text], index) => {
+    const bytes = Buffer.from(text, "utf8");
+    resultFiles.set(`${id}/${input}/${index}`, { bytes, mime });
+    return { version: 1, session_id: id, input_id: input, index, name, mime_type: mime, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  });
+  const t = now() - 60;
+  sessions.set(id, { meta: { id, source: "api_server", title: "A page for the trip", started_at: t, last_active: t, pinned: false, message_count: 2 },
+    messages: [{ id: rowId(), role: "user", content: "Make a page for the trip", timestamp: t }, { id: rowId(), role: "assistant", content: "Here is the page.", attachments, timestamp: t }] });
+}
+
 server.listen(PORT, HOST, () => console.log("mock hermes on", HOST, PORT));
 
 // Upload service ---------------------------------------------------------------------------------

@@ -7,6 +7,8 @@
 With dudan as Android’s default assistant, **Settings > Assistant > Open Live by default** switches assistant launches to [Live calls](live-calls.md#open-live-with-android-assistant) on the current Booper connection. The overlay, wake word and shortcut descriptions below describe the default when this switch is off.
 
 - Frosted glass cards on a dusk sky, after Superhuman's panels, with components after [beautifului.dev](https://www.beautifului.dev/). Messages sit straight on the sky, which darkens while a chat is open so the text keeps its contrast. The prompt bar is the only glass card on the chat screen. An empty chat shows a large greeting and the prompt bar. The prompt bar holds the message, the attach menu, the model picker, the mic and the send button. Work steps are tool chips, code blocks have a header and line numbers, and approvals have one filled primary choice. Dialogs, sheets and the side-key overlay blur the screen behind them. The Fold 7 inner screen shows the sidebar as a second card. The cover screen gets a full-screen frosted sheet. Swipe right on a completed message to [reply to it](development.md#reply-to-a-message) when the server supports references. Tables, code blocks and charts keep their own sideways swipes.
+- Library, in the menu, shows what the agent made to keep, in its latest version, next to the photos and files of your chats. Each has a preview, its kind and when it last changed. Search reads titles, chats and the text itself, and a kind works too, such as “doc”. Something you open stands beside the list, or over it on a small screen, and works as it does in its chat: ticks, edits and notes are the same ones. More goes to the chat. Ask puts what you selected in that chat's message box and never sends it. Library opens with recent history. Filters and search work on what’s already loaded. Scroll to the bottom or choose **Load more history** to check older messages. It shows only the chats that the chat list shows for this connection, keeps what it read in memory only, and downloads a file when you open it, apart from the small photo previews.
+- Panes: on an unfolded phone or a wide window, the chat list, the chat and an open document move as one. Drag the line between two of them to give either more room, and that width is kept for the next time. Drag it off the side to close the list or the document, or drag a document over the chat to give it the whole window. Text takes its new width at once and then only slides, so it wraps once, and you keep your place in the chat. With animations turned off in the phone's settings, the panes are there at once.
 - Settings > Appearance > Background picks the sky: Dusk (the default indigo and lavender), Ocean, Forest, Sunset, Graphite or Midnight. The glass, menus, sheets and the overlay take their tint from it.
 - Settings > Appearance > Accent color picks one of eight colors (moon white, lavender, blue, teal, green, amber, coral, pink) for the send button, your chat bubbles, links, switches and the glow in the sky.
 - Settings > Appearance > Reduce transparency swaps the glass for solid panels. It also switches on by itself when the phone's color contrast (Accessibility > Color and motion) is set to medium or high.
@@ -51,6 +53,36 @@ Images in blocks share one memory budget: 64 MB of decoded pictures on screen at
 When a button or form submit can't send because a reply is still coming in, dudan asks you to wait and skips the steps after it, such as resetting the form.
 
 Copy, share, the reply notification and read-aloud turn each block into the markdown it stands for: a table stays a table, and steps become a numbered list.
+
+### Lists and documents that stay
+
+A `SavedCard` is a card the user keeps using, such as a shopping, packing or task list. Tick an item and dudan saves it on that device at once. It sends no message and starts no turn. The tick is still there after a restart. Your next message in the chat tells the agent what is ticked, and when it changes the list, the original card changes where it stands. Ticks go with the item's name, so they survive a new order or a new group. An item that was removed and comes back starts unticked. The agent changes a tick only for the items it lists in the card's `changed` argument.
+
+A `Document` shows as a small tile, which stays lit while the document is open. Tap it to read the text, with Copy and Close. On an unfolded phone or a wide window it opens beside the chat, and the chat list makes room on anything narrower than 1100 dp. Full screen gives it the whole window, and Beside the chat brings the chat back. On a narrow screen it opens over the chat. Back or Escape goes one step back. Ask for an edit in the chat and the open document changes in place.
+
+A document can do what a card can. Its content is Markdown, or Markdown mixed with the same components a card has, such as choices, tables, buttons and forms. Ticks and choices are saved, kept through a revision and told to the agent in the same way. Ask for a shopping list in a document you have, and the agent adds it there. A button or form in a document sends its message to the chat. On a narrow screen that closes the document, and from full screen it goes back beside the chat, so you see the answer.
+
+Edit, the pencil above a document, lets you write in it where it stands: type, select, make headings, emphasis and lists, and undo. Tables, code and components stay as they are between the words. What you write is saved on this device as you go, encrypted next to your ticks, and the chat's history doesn't change. Nothing is sent while you write. The whole text goes to the agent with your next message in that chat, up to 24,000 characters per document, so a change you ask for starts from your words. If a new version comes in that was made without them, your text stays and you choose. More brings back the assistant's version, or your own text after a newer one took its place. Edits stay on the device they were made on.
+
+A `Design` is one or more screens drawn from boxes, ovals, lines and words. It opens on a board: pinch or Ctrl and scroll to zoom, drag to move, double-tap to go to a screen and back. Tap a part to pin a note to it or to ask about it. Notes go along with your next message, like ticks. A design holds no code, links or pictures.
+
+A list item with a box, `- [ ] Dog food`, `- [x] Eggs` or the same with ☐ and ☑, can be ticked in a document and in a saved card. Its name is its text within the headings above it, so an item that gets new wording starts over. Copy in a document writes the boxes as they are now. Boxes in code samples stay text, HTML shows as text, and an OpenUI block inside the Markdown shows as code.
+
+```
+root = SavedCard("groceries", [header, list])
+header = CardHeader("Groceries")
+list = CheckBoxGroup("list", [CheckBoxItem("Dog food", "2 kg", "dog-food"), CheckBoxItem("Eggs", "10", "eggs")])
+```
+
+```
+root = Document("garden-party", "Garden party", [plan, day])
+plan = "Four guests are coming.\n\n## Shopping\n\n- [ ] Dog food\n- [ ] Lemonade"
+day = RadioGroup("day", [RadioItem("Saturday", "", "sat"), RadioItem("Sunday", "", "sun")], "sat")
+```
+
+Both are dudan's own additions to OpenUI. `SavedCards` in `openui/` finds every version of an id in the chat's answers, oldest first. An update that was cut off is ignored. Choices in boxes in Markdown, check boxes, switches, radio buttons, selects, chips and option cards are saved, encrypted, per connection and chat. Text fields and everything inside a `Form` stay on screen until you send them. Each turn's instructions end with the item ids and their state as JSON, marked as data. Labels stay out, because they can hold text from a web page. A box in Markdown has no other name than its text, which is sent as a short id such as `dog-food`.
+
+Ticks don't sync between devices. A message steered into a running reply carries no card state, and a follow-up that is retried keeps the state it was first sent with. dudan finds versions in the answers it has loaded, so in a very long chat the card moves to the oldest loaded answer that has it. In Live mode and other spoken turns the agent can read the ticks and can't change the card.
 
 ## Scheduled tasks
 

@@ -4,7 +4,6 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -88,6 +87,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
+import nl.bartvandermeeren.dudan.ui.animateHeight
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.openui.ActionPlan
 import nl.bartvandermeeren.dudan.openui.ActionStep
@@ -96,6 +96,7 @@ import nl.bartvandermeeren.dudan.openui.OpenUiParser
 import nl.bartvandermeeren.dudan.openui.OpenUiProgram
 import nl.bartvandermeeren.dudan.openui.OpenUiText
 import nl.bartvandermeeren.dudan.openui.Pending
+import nl.bartvandermeeren.dudan.openui.SavedCard
 import nl.bartvandermeeren.dudan.openui.UiNode
 import nl.bartvandermeeren.dudan.openui.displayText
 import nl.bartvandermeeren.dudan.openui.unbind
@@ -135,6 +136,11 @@ internal class OpenUiScope(
     val inputs: SnapshotStateMap<String, Any?>,
     val streaming: Boolean,
     val host: OpenUiHost?,
+    /** The block's own text, which tells a saved card from an update to it. */
+    val source: String = "",
+    /** Set inside a saved card, where [save] keeps the choices made in it. */
+    val card: SavedCard? = null,
+    val save: (group: String, picks: Map<String, Boolean>) -> Unit = { _, _ -> },
     val busyNotice: () -> Unit,
 ) {
     fun values(): Map<String, Any?> = defaults + state
@@ -195,7 +201,7 @@ fun OpenUiBlock(source: String, modifier: Modifier = Modifier) {
     val state = rememberSaveable(saver = ValuesSaver) { mutableStateMapOf<String, Any?>() }
     val inputs = rememberSaveable(saver = ValuesSaver) { mutableStateMapOf<String, Any?>() }
     val busy = stringResource(R.string.openui_busy)
-    val scope = OpenUiScope(program, defaults, state, inputs, streaming, host) {
+    val scope = OpenUiScope(program, defaults, state, inputs, streaming, host, source) {
         Toast.makeText(context, busy, Toast.LENGTH_SHORT).show()
     }
     // A bug the evaluator hits on some model output must not take the app down with it; the block
@@ -216,7 +222,7 @@ fun OpenUiBlock(source: String, modifier: Modifier = Modifier) {
  * Saves a block's `$variables` and typed values as JSON, which a saved-state bundle can hold. They
  * are strings, numbers, booleans and lists or maps of those.
  */
-private val ValuesSaver = Saver<SnapshotStateMap<String, Any?>, String>(
+internal val ValuesSaver = Saver<SnapshotStateMap<String, Any?>, String>(
     save = { map -> JsonObject(map.mapValues { (_, v) -> toJson(v) }).toString() },
     restore = { text ->
         mutableStateMapOf<String, Any?>().apply {
@@ -259,7 +265,7 @@ internal fun Render(value: Any?, modifier: Modifier = Modifier, topLevel: Boolea
     when (val v = unbind(value)) {
         is UiNode -> Node(v, modifier, topLevel)
         is List<*> -> Children(v, modifier)
-        is String -> if (v.isNotBlank()) Markdown(v, modifier)
+        is String -> if (v.isNotBlank()) CardText(v, modifier)
         is Pending -> if (LocalStreaming.current) Skeleton(modifier)
         is Double, is Boolean -> Text(displayText(v), style = MaterialTheme.typography.bodyLarge, color = Palette.TextPrimary, modifier = modifier)
         else -> Unit
@@ -291,6 +297,7 @@ internal fun drawable(item: Any?, streaming: Boolean): Boolean = when (val v = u
 private fun Node(n: UiNode, modifier: Modifier, topLevel: Boolean) {
     when (n.type) {
         "Card" -> CardView(n, modifier, topLevel)
+        "SavedCard", "Document", "Design" -> SavedNodeView(n, modifier)
         "Stack" -> StackView(n, modifier)
         "CardHeader" -> CardHeaderView(n, modifier)
         "InlineHeader" -> InlineHeaderView(n, modifier)
@@ -331,7 +338,7 @@ private val INPUT_TYPES = nl.bartvandermeeren.dudan.openui.OpenUiLibrary.inputs
 
 /** The reply's own Card sits on the sky like any answer; a Card inside it gets a quiet pane. */
 @Composable
-private fun CardView(n: UiNode, modifier: Modifier, topLevel: Boolean) {
+internal fun CardView(n: UiNode, modifier: Modifier, topLevel: Boolean) {
     val content: @Composable () -> Unit = {
         Children(n.list("children"))
         Sources(OpenUiText.cardSources(n))
@@ -409,7 +416,7 @@ private fun TextContentView(n: UiNode, modifier: Modifier) {
         "large-heavy" -> base.copy(fontSize = 20.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold)
         else -> base
     }
-    Markdown(text, modifier, style)
+    CardText(text, modifier, style)
 }
 
 @Composable
@@ -417,9 +424,9 @@ private fun MarkdownView(n: UiNode, modifier: Modifier) {
     val text = n.string("textMarkdown") ?: return
     when (n.string("variant")) {
         "card", "sunk" -> Box(modifier.fillMaxWidth().pane(RoundedCornerShape(18.dp), if (n.string("variant") == "sunk") Palette.Code else Palette.Surface, outline = Palette.Hairline).padding(16.dp)) {
-            Markdown(text)
+            CardText(text)
         }
-        else -> Markdown(text, modifier)
+        else -> CardText(text, modifier)
     }
 }
 
@@ -452,7 +459,7 @@ private fun CalloutView(n: UiNode, modifier: Modifier) {
 }
 
 @Composable
-private fun Sources(items: List<Map<*, *>>) {
+internal fun Sources(items: List<Map<*, *>>) {
     if (items.isEmpty()) return
     val scope = LocalOpenUiScope.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -734,7 +741,7 @@ private fun FoldView(items: List<UiNode>, openByDefault: Boolean, foldable: Bool
         items.forEachIndexed { index, item ->
             if (index > 0) HorizontalDivider(color = Palette.Hairline)
             var open by rememberSaveable(item.string("value") ?: "$index") { mutableStateOf(openByDefault || !foldable) }
-            Column(Modifier.fillMaxWidth().animateContentSize()) {
+            Column(Modifier.fillMaxWidth().animateHeight()) {
                 Row(
                     Modifier
                         .fillMaxWidth()

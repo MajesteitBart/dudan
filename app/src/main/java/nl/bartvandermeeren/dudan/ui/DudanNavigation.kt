@@ -26,7 +26,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.Dp
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.ui.components.DudanIcons
 import nl.bartvandermeeren.dudan.ui.components.GlassDropdownMenu
@@ -35,7 +34,7 @@ import nl.bartvandermeeren.dudan.ui.chat.LongPressLabel
 import nl.bartvandermeeren.dudan.ui.theme.LocalAccent
 import nl.bartvandermeeren.dudan.ui.theme.Palette
 
-// The sidebar is the only column beside the chat, including on an unfolded phone.
+// The sidebar's width until the user drags its edge.
 // Keep at least 335 dp for the detail pane and 1 dp for its divider.
 internal fun sidebarWidth(width: Int): Int = (width - 336).coerceIn(264, 320)
 
@@ -50,7 +49,7 @@ internal fun showChatList(screen: Screen, wide: Boolean, docked: Boolean, listOp
 internal class ChatPanel(
     val screen: Screen,
     val visible: Boolean,
-    val width: Dp,
+    val panes: PaneState,
     val toggle: () -> Unit,
     val navigate: (Screen) -> Unit,
     val newChat: () -> Unit,
@@ -66,13 +65,13 @@ internal fun ChatPanelButton() {
 
 internal enum class Destination(val screen: Screen, val label: Int, val icon: ImageVector) {
     Chats(Screen.Chat, R.string.inbox_title, Icons.Outlined.Forum),
-    Media(Screen.Library, R.string.nav_media, Icons.Outlined.GridView),
+    Library(Screen.Library, R.string.nav_media, Icons.Outlined.GridView),
     Skills(Screen.Skills, R.string.skills, Icons.Outlined.AutoStories),
     Tasks(Screen.Jobs, R.string.nav_tasks, Icons.Outlined.Schedule),
     Settings(Screen.Settings, R.string.settings, Icons.Outlined.Settings),
     ;
 
-    fun matches(current: Screen) = screen == current || (this == Media && current == Screen.ChatFiles)
+    fun matches(current: Screen) = screen == current || (this == Library && current == Screen.ChatFiles)
 }
 
 internal fun phoneDestination(screen: Screen, inbox: Boolean): Destination? =

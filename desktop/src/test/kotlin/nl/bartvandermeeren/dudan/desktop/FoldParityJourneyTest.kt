@@ -215,10 +215,10 @@ class FoldParityJourneyTest {
                 waitForText("Recent results", timeout = 5_000)
             }
 
-            // Library screen (Media / Files and photos) + detail view.
+            // Library: files next to what the agent made, and a detail view.
             onNodeWithContentDescription("Back").performClick()
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Chat }
-            section("Media")
+            section("Library")
             waitUntil(timeoutMillis = 5_000) { vm.screen == Screen.Library }
             waitUntil(timeoutMillis = 15_000) { onAllNodesWithText("Searching", substring = true).fetchSemanticsNodes().isEmpty() }
             shot("fold-07-library")

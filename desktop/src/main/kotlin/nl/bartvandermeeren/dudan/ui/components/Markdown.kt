@@ -1,5 +1,11 @@
 package nl.bartvandermeeren.dudan.ui.components
 
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.ui.semantics.Role
+import nl.bartvandermeeren.dudan.openui.TaskItem
+import nl.bartvandermeeren.dudan.ui.openui.LocalOpenUiScope
 import androidx.compose.foundation.background
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
@@ -163,7 +169,8 @@ private fun InlineText(node: Node, style: TextStyle, modifier: Modifier = Modifi
 private fun ListBlock(node: Node, ordered: Boolean, start: Int, style: TextStyle, depth: Int) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         node.children().filterIsInstance<ListItem>().forEachIndexed { index, item ->
-            Row {
+            val task = item.firstChild as? TaskItem
+            if (task != null) TaskRow(task, item, style, depth) else Row {
                 val marker = when {
                     ordered -> "${start + index}."
                     depth == 0 -> "•"
@@ -179,6 +186,37 @@ private fun ListBlock(node: Node, ordered: Boolean, start: Int, style: TextStyle
                     item.children().forEach { MarkdownBlock(it, style, depth + 1) }
                 }
             }
+        }
+    }
+}
+
+/** An item with a box. In a saved card or document a tap is kept on this device; anywhere else the box shows what was written. */
+@Composable
+private fun TaskRow(task: TaskItem, item: ListItem, style: TextStyle, depth: Int) {
+    val scope = LocalOpenUiScope.current
+    val card = scope?.card
+    val on = card?.isOn(task) ?: task.checked
+    val accent = LocalAccent.current
+    val parts = item.children().drop(1)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth()
+                .then(if (card == null) Modifier else Modifier.toggleable(on, role = Role.Checkbox) { scope.save(task.group, mapOf(task.item to it)) }),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // The same place and size as a box in a check box group, which can stand right above it.
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                Checkbox(
+                    checked = on, onCheckedChange = null, enabled = card != null,
+                    colors = CheckboxDefaults.colors(checkedColor = accent.color, checkmarkColor = accent.on, uncheckedColor = Palette.Outline),
+                )
+            }
+            // A long press that starts a selection would swallow the tap.
+            Box(Modifier.weight(1f)) { DisableSelection { parts.firstOrNull()?.let { MarkdownBlock(it, style, depth + 1) } } }
+        }
+        if (parts.size > 1) Column(Modifier.padding(start = 28.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            parts.drop(1).forEach { MarkdownBlock(it, style, depth + 1) }
         }
     }
 }

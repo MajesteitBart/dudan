@@ -3,29 +3,21 @@ package nl.bartvandermeeren.dudan.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -63,6 +55,8 @@ import nl.bartvandermeeren.dudan.ui.extras.LibraryScreen
 import nl.bartvandermeeren.dudan.ui.extras.OlderFileMessage
 import nl.bartvandermeeren.dudan.ui.extras.SearchScreen
 import nl.bartvandermeeren.dudan.ui.extras.SkillsScreen
+import nl.bartvandermeeren.dudan.ui.openui.DocumentLayout
+import nl.bartvandermeeren.dudan.ui.chat.CardHosts
 import nl.bartvandermeeren.dudan.ui.settings.SettingsScreen
 import nl.bartvandermeeren.dudan.ui.settings.SetupScreen
 import nl.bartvandermeeren.dudan.ui.theme.Accent
@@ -183,15 +177,29 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
         val docked = vm.sidebarOpen
-        val showInbox = showChatList(screen, wide, docked, listOpen)
+        val cards = remember(conversation.messages, conversation.cardChoices) { conversation.savedCards() }
+        val document = vm.openDocument?.takeIf { it.first == conversation.sessionId && screen == Screen.Chat }
+            ?.let { cards[it.second] }?.takeIf { it.opens }
+        // The chat keeps its composer beside an open document, so on anything but a very wide window the list makes room.
+        val yields = document != null && wide && maxWidth < 1100.dp
+        val listDocked = docked && !yields
+        val showInbox = showChatList(screen, wide, listDocked, listOpen)
         val cover = !wide && showInbox
-        val tab = if (!wide) compactDestination(screen, cover) else null
-        val sidebar = sidebarWidth(maxWidth.value.toInt()).dp
+        // Something open from the library has the whole of a small screen.
+        val filled = (screen == Screen.Library && vm.libraryViews[null]?.open != null) || (screen == Screen.ChatFiles && vm.libraryViews[currentId]?.open != null)
+        val tab = if (!filled && !wide) compactDestination(screen, cover) else null
+        val panes = vm.panes
+        panes.arrange(maxWidth.value, sidebarWidth(maxWidth.value.toInt()).toFloat(), wide, listDocked, document != null, conversation.sessionId to screen)
+        PaneMotion(panes)
         val back: () -> Unit = {
             vm.screen = if (vm.browseTargets.returnToResults) Screen.Search else Screen.Chat
         }
         val toggle: () -> Unit = {
-            if (wide) vm.sidebarOpen = !vm.sidebarOpen else inbox()
+            when {
+                yields -> { vm.openDocument = null; vm.sidebarOpen = true }
+                wide -> vm.sidebarOpen = !vm.sidebarOpen
+                else -> inbox()
+            }
         }
 
         var shownChat by remember { mutableStateOf(currentId) }
@@ -212,34 +220,28 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
                         onSearch = { vm.screen = Screen.Search },
                         navigate = { vm.screen = it },
                         onOpenSession = ::openChat,
-                        modifier = (if (wide) Modifier.width(sidebar) else Modifier.fillMaxWidth()).fillMaxHeight(),
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
             }
-            val panel = remember(wide, screen == Screen.Chat) { MutableTransitionState(if (wide) docked else showInbox) }
-            panel.targetState = if (wide) docked else showInbox
+            val panel = remember(wide, screen == Screen.Chat) { MutableTransitionState(if (wide) listDocked else showInbox) }
+            panel.targetState = if (wide) listDocked else showInbox
 
-            Row(Modifier.weight(1f).fillMaxWidth()) {
-                if (wide && screen.usesChatList) AnimatedVisibility(
-                    visibleState = panel,
-                    enter = expandHorizontally(tween(240), expandFrom = Alignment.Start) + fadeIn(),
-                    exit = shrinkHorizontally(tween(200), shrinkTowards = Alignment.Start) + fadeOut(),
-                ) {
-                    Row { chatList(); VerticalDivider(color = Palette.Hairline) }
-                }
-                val navigation = if (wide) ChatPanel(
-                    screen = screen,
-                    visible = docked,
-                    width = sidebar,
-                    toggle = toggle,
-                    navigate = { vm.screen = it },
-                    newChat = ::today,
-                ) else null
-                CompositionLocalProvider(
-                    LocalChatPanel provides navigation,
-                    LocalThreadTitles provides titles,
-                ) {
-                    Box(Modifier.weight(1f).fillMaxHeight()) {
+            val navigation = if (wide) ChatPanel(
+                screen = screen,
+                visible = listDocked,
+                panes = panes,
+                toggle = toggle,
+                navigate = { vm.screen = it },
+                newChat = ::today,
+            ) else null
+            CompositionLocalProvider(
+                LocalChatPanel provides navigation,
+                LocalThreadTitles provides titles,
+            ) {
+                ListPanes(panes, chatList.takeIf { wide && screen.usesChatList }, live = screen == Screen.Chat,
+                    onHide = { vm.sidebarOpen = false }, Modifier.weight(1f).fillMaxWidth()) {
+                    Box(Modifier.fillMaxSize()) {
                         if (!cover || !panel.isIdle) {
                             if (screen == Screen.Settings) {
                                 SettingsScreen(vm, settings, onBack = back, shortcutTaken = shortcutTaken)
@@ -259,23 +261,29 @@ private fun DudanScreens(vm: MainViewModel, actions: ChatHostActions, shortcutTa
                                             key(settings.server, file.key) {
                                                 OlderFileMessage(vm, settings, file, onLatest = { vm.fileTarget = null })
                                             }
-                                        } else ChatPane(
-                                            vm = vm,
-                                            settings = settings,
-                                            dockedPanel = if (wide) docked else null,
-                                            onMenu = toggle,
-                                            actions = actions,
-                                        ) { modifier, model ->
-                                            Today(
-                                                vm = vm,
-                                                user = settings.userName,
-                                                wide = wide,
-                                                panel = showInbox,
-                                                modifier = modifier,
-                                                onPanel = toggle,
-                                                onModel = model,
-                                                onChat = ::openChat,
-                                            )
+                                        } else CardHosts(vm, conversation.sessionId, cards, document?.id, onSent = { if (wide) panes.full = false else vm.openDocument = null }) {
+                                            DocumentLayout(panes, document, wide, conversation.sessionId, document?.let(conversation::replyTo),
+                                                onClose = { vm.openDocument = null }) { room ->
+                                                ChatPane(
+                                                    vm = vm,
+                                                    settings = settings,
+                                                    dockedPanel = if (wide) listDocked else null,
+                                                    onMenu = toggle,
+                                                    actions = actions,
+                                                    modifier = room,
+                                                ) { modifier, model ->
+                                                    Today(
+                                                        vm = vm,
+                                                        user = settings.userName,
+                                                        wide = wide,
+                                                        panel = showInbox,
+                                                        modifier = modifier,
+                                                        onPanel = toggle,
+                                                        onModel = model,
+                                                        onChat = ::openChat,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }

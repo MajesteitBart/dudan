@@ -93,6 +93,7 @@ import kotlin.math.roundToInt
 import nl.bartvandermeeren.dudan.R
 import nl.bartvandermeeren.dudan.openui.ActionStep
 import nl.bartvandermeeren.dudan.openui.Bound
+import nl.bartvandermeeren.dudan.openui.SavedCards
 import nl.bartvandermeeren.dudan.openui.UiNode
 import nl.bartvandermeeren.dudan.openui.displayText
 import nl.bartvandermeeren.dudan.openui.formatNumber
@@ -249,6 +250,7 @@ private fun errorText(error: FieldError): String = when (error.code) {
 private fun fieldKey(form: FormScope?, input: UiNode) = "${form?.name.orEmpty()}/${input.string("name").orEmpty()}"
 
 internal fun fieldValue(scope: OpenUiScope, form: FormScope?, input: UiNode): Any? {
+    if (form == null && scope.card != null && SavedCards.keeps(input)) return scope.card.value(input)
     (input.props["value"] as? Bound)?.let { bound ->
         return if (scope.state.containsKey(bound.state)) scope.state[bound.state] else scope.defaults[bound.state] ?: defaultValue(input)
     }
@@ -257,6 +259,11 @@ internal fun fieldValue(scope: OpenUiScope, form: FormScope?, input: UiNode): An
 }
 
 private fun setFieldValue(scope: OpenUiScope, form: FormScope?, input: UiNode, value: Any?) {
+    // Only choices between the agent's own items are kept. Text, and anything in a form, stays here until it is sent.
+    if (form == null && scope.card != null && SavedCards.keeps(input)) {
+        SavedCards.slug(input.string("name"))?.let { scope.save(it, SavedCards.picks(input, value)) }
+        return
+    }
     val bound = input.props["value"] as? Bound
     if (bound != null) scope.state[bound.state] = value else scope.inputs[fieldKey(form, input)] = value
     form?.errors?.remove(input.string("name").orEmpty())

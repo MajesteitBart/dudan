@@ -7,8 +7,9 @@ import kotlinx.serialization.json.Json
 import nl.bartvandermeeren.dudan.chat.FollowUpImages
 import nl.bartvandermeeren.dudan.chat.FollowUpQueue
 import nl.bartvandermeeren.dudan.chat.FollowUpStore
+import nl.bartvandermeeren.dudan.openui.CardChoices
 
-/** Encrypted follow-ups and draft text, separated by account and chat. Never store the bearer. */
+/** Encrypted follow-ups, card choices and draft text, separated by account and chat. Never store the bearer. */
 internal class AndroidFollowUpStore(
     private val prefs: SharedPreferences,
     private val photos: File,
@@ -22,6 +23,8 @@ internal class AndroidFollowUpStore(
         File(context.noBackupFilesDir, "follow-ups"),
     )
 
+    /** An older dudan must still read the ticks beside what a newer one keeps with them. */
+    private val cardJson = Json { ignoreUnknownKeys = true }
     var account: String? = null
 
     private fun key(session: String) = PushWakes.sha256("$account\n$session")
@@ -41,16 +44,26 @@ internal class AndroidFollowUpStore(
     }
 
     override fun write(sessionId: String, queue: FollowUpQueue): Boolean = runCatching {
-        val key = key(sessionId)
+        commit(key(sessionId), if (queue.isEmpty && queue.runId == null) null else Json.encodeToString(queue))
+    }.getOrDefault(false)
+
+    override fun readCards(sessionId: String): Map<String, CardChoices> =
+        prefs.getString("cards:" + key(sessionId), null)?.let(decryptText)
+            ?.let { runCatching { cardJson.decodeFromString<Map<String, CardChoices>>(it) }.getOrNull() }.orEmpty()
+
+    override fun writeCards(sessionId: String, cards: Map<String, CardChoices>): Boolean = runCatching {
+        commit("cards:" + key(sessionId), if (cards.isEmpty()) null else Json.encodeToString(cards))
+    }.getOrDefault(false)
+
+    private fun commit(key: String, text: String?): Boolean {
         val previous = prefs.getString(key, null)
-        val edit = if (queue.isEmpty && queue.runId == null) prefs.edit().remove(key)
-        else prefs.edit().putString(key, encryptText(Json.encodeToString(queue)))
-        if (edit.commit()) return@runCatching true
-        // SharedPreferencesImpl updates in-memory state before disk write; roll back so a later apply() cannot persist a rejected queue.
+        val edit = if (text == null) prefs.edit().remove(key) else prefs.edit().putString(key, encryptText(text))
+        if (edit.commit()) return true
+        // SharedPreferencesImpl updates in-memory state before disk write; roll back so a later apply() cannot persist a rejected value.
         if (previous == null) prefs.edit().remove(key).commit()
         else prefs.edit().putString(key, previous).commit()
-        false
-    }.getOrDefault(false)
+        return false
+    }
 
     override fun images(sessionId: String) = FollowUpImages(File(photos, key(sessionId)), sealBytes, openBytes)
 }

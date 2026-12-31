@@ -1,6 +1,5 @@
 package nl.bartvandermeeren.dudan.ui.chat
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -44,6 +43,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import nl.bartvandermeeren.dudan.ui.animateHeight
 import nl.bartvandermeeren.dudan.desktop.res.*
 import nl.bartvandermeeren.dudan.data.*
 import nl.bartvandermeeren.dudan.ui.components.LocalWindowShown
@@ -144,7 +144,7 @@ fun AgentScreenCard(controller: DesktopController, onOpen: () -> Unit) {
     val stopped = view.session.state == DesktopState.Stopped
     Column(Modifier.padding(horizontal = 16.dp).widthIn(max = CardMaxWidth).fillMaxWidth().pane(RoundedCornerShape(18.dp))
         .clickable(enabled = !stopped, onClickLabel = stringResource(if (inline) Res.string.desktop_collapse else Res.string.desktop_show)) { inline = !inline }
-        .animateContentSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        .animateHeight().padding(horizontal = 12.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!inline && view.bitmap != null) DesktopSurface(view, false, Modifier.width(64.dp).aspectRatio(aspect)) {}
             Column(Modifier.weight(1f)) {

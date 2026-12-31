@@ -655,6 +655,34 @@ class MainViewModel internal constructor(
     private data class ThreadVisit(val sessionId: String, val position: MessagePosition?)
     private val threadTrail = mutableStateListOf<ThreadVisit>()
     internal var messageTarget by mutableStateOf<MessagePosition?>(null)
+    /** The document that is open beside or over its chat, as chat and document id. */
+    internal var openDocument by mutableStateOf<Pair<String, String>?>(null)
+    /** Documents the user is writing in, by chat and document. What is written is kept as it goes. */
+    internal val drafts = mutableStateMapOf<String, nl.bartvandermeeren.dudan.ui.openui.DocumentDraft>()
+    /** What the library shows, by the one chat it is about or null for all. */
+    internal val libraryViews = mutableStateMapOf<String?, nl.bartvandermeeren.dudan.ui.extras.LibraryView>()
+
+    /** Goes to where [card] is in its chat, with a document open. */
+    internal fun openArtifact(chat: String, card: nl.bartvandermeeren.dudan.openui.SavedCard, beside: Boolean = true) {
+        if (screen != Screen.Chat || currentId.value != chat) openSession(chat)
+        if (!card.opens) messageTarget = MessagePosition(chat, card.messageId) else if (beside) openDocument = chat to card.id
+    }
+
+    /** Puts a passage in the message box of its chat. The user finishes the question and sends it. */
+    internal fun askAbout(chat: String, card: nl.bartvandermeeren.dudan.openui.SavedCard, passage: String, beside: Boolean) {
+        openArtifact(chat, card, beside)
+        scope.launch {
+            val line = getString(Res.string.ask_draft, card.title, passage.take(1_000))
+            if (currentId.value != chat) return@launch
+            composerText = listOf(composerText.trimEnd(), line).filter { it.isNotEmpty() }.joinToString("\n\n") + " "
+            focusComposer = true
+        }
+    }
+
+    /** The list, chat and document beside each other. Widths the user dragged stay for the next launch. */
+    internal val panes = PaneState(store.prefs.value.listWidth, store.prefs.value.chatShare) { list, chat ->
+        scope.launch { store.setPanes(list, chat) }
+    }
     private var navigation = 0L
     internal val canReturnToThread: Boolean get() = threadTrail.isNotEmpty()
 
@@ -748,6 +776,12 @@ class MainViewModel internal constructor(
                 if (followUps.account != account || s.harness != Harness.Booper) liveHandoff.reset()
                 followUps.account = account
                 if (previousServer != s.server) marks.use(s.server.placementAccount(), s.pairedRelay)
+                if (previousServer != null && (!s.isConfigured || previousServer != s.server)) {
+                    library = null
+                    libraryViews.clear()
+                    drafts.clear()
+                    openDocument = null
+                }
                 if (!s.isConfigured) {
                     if (previousServer != null) engine.reset()
                     previousServer = null
@@ -772,7 +806,6 @@ class MainViewModel internal constructor(
                     quotes.clear()
                     fileTarget = null
                     taskResultTarget = null
-                    library = null
                     browseTargets.clear()
                     flushDrafts()
                     _currentId.value = engine.startNew()

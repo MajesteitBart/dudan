@@ -63,6 +63,9 @@ data class DesktopPrefs(
     /** "nl", "en", or empty to let the call follow the speaker. */
     val callLanguage: String = "",
     val callAudio: CallAudio = CallAudio(),
+    /** The list's width in dp and the chat's share beside a document, once the user dragged them. */
+    val listWidth: Float? = null,
+    val chatShare: Float? = null,
 ) {
     fun shortcut(action: ShortcutAction): KeyCombo? = shortcuts[action]
 }
@@ -178,6 +181,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
         val englishVoice: String = Kokoro.DEFAULT,
         val otherVoice: String = Supertonic.DEFAULT,
         val live: StoredLive = StoredLive(),
+        val listWidth: Float? = null,
+        val chatShare: Float? = null,
     )
 
     private val file = File(dir, "settings.json")
@@ -268,6 +273,7 @@ class DesktopSettings(val dir: File = defaultDir()) {
     /** Snaps to the nearest of [TEXT_SCALES]. */
     suspend fun setTextScale(value: Float) = edit { it.copy(textScale = TEXT_SCALES.minBy { step -> kotlin.math.abs(step - value) }) }
 
+    suspend fun setPanes(listWidth: Float?, chatShare: Float) = edit { it.copy(listWidth = listWidth, chatShare = chatShare) }
     suspend fun setThreadSort(value: ThreadSort) = edit { it.copy(threadSort = value.id) }
     suspend fun setCallApproval(account: String, approved: Boolean) = edit {
         it.copy(callApprovals = if (approved) it.callApprovals + account else it.callApprovals - account)
@@ -331,6 +337,8 @@ class DesktopSettings(val dir: File = defaultDir()) {
             englishVoice = Kokoro.voice(englishVoice).id,
             otherVoice = Supertonic.voice(otherVoice).id,
             live = live.toLivePrefs(),
+            listWidth = listWidth,
+            chatShare = chatShare,
         )
     }
 
